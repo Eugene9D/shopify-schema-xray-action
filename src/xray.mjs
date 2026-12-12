@@ -11,13 +11,41 @@ if (!domainRaw) {
 const cleanDomain = domainRaw.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 const endpoint = 'https://agentcartfix.com/mcp';
 
+export function interpretAudit(rpc) {
+  if (!rpc || rpc.error || !rpc.result || rpc.result.isError) {
+    throw new Error('Upstream MCP audit failed: ' + JSON.stringify(rpc?.error || rpc?.result || rpc));
+  }
+  const r = rpc.result;
+  let receipt = r.structuredContent;
+  if (!receipt) {
+    const textBlock = r.content?.find((b) => b.type === 'text')?.text;
+    if (!textBlock) throw new Error('Missing structuredContent and text block in MCP response');
+    receipt = JSON.parse(textBlock);
+  }
+  const d = receipt?.data ?? receipt;
+  const rawScore = d?.score ?? d?.readiness_score;
+  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore) || rawScore < 0 || rawScore > 100) {
+    throw new Error('Invalid or missing numeric score in signed receipt');
+  }
+  const checkedPages = Number(d?.catalog?.products_page_checked ?? d?.products_checked ?? 0);
+  const failedSkus = Number(d?.failing_skus_in_sample ?? d?.failing_sku_count ?? (d?.top_failing_skus?.length || 0));
+  return {
+    score: Math.round(rawScore),
+    evidence: checkedPages > 0 ? 'sampled' : 'not_measured',
+    checkedPages,
+    failedSkus,
+    examples: d?.top_failing_skus || d?.failing_skus || [],
+    siteDefects: d?.site_defects || [],
+  };
+}
+
 async function callAudit(domain) {
   const initRes = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Accept': 'application/json, text/event-stream',
-      'User-Agent': 'Shopify-Schema-XRay-Action/1.0'
+      'User-Agent': 'Shopify-Schema-XRay-Action/1.0.1'
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -26,17 +54,25 @@ async function callAudit(domain) {
       params: {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'shopify-schema-xray-action', version: '1.0.0' }
+        clientInfo: { name: 'shopify-schema-xray-action', version: '1.0.1' }
       }
     })
   });
+  if (!initRes.ok) throw new Error(`Initialize HTTP ${initRes.status}`);
   const sid = initRes.headers.get('mcp-session-id');
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json, text/event-stream',
-    'User-Agent': 'Shopify-Schema-XRay-Action/1.0'
+    'MCP-Protocol-Version': '2025-06-18',
+    'User-Agent': 'Shopify-Schema-XRay-Action/1.0.1'
   };
   if (sid) headers['Mcp-Session-Id'] = sid;
+
+  await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
+  });
 
   const toolRes = await fetch(endpoint, {
     method: 'POST',
@@ -45,38 +81,31 @@ async function callAudit(domain) {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: {
-        name: 'audit_store_agent_readiness',
-        arguments: { domain }
-      }
+      params: { name: 'audit_store_agent_readiness', arguments: { domain } }
     })
   });
+  if (!toolRes.ok) throw new Error(`Tool call HTTP ${toolRes.status}`);
   const raw = await toolRes.text();
-  let parsed;
+  let rpc;
   try {
-    parsed = JSON.parse(raw);
+    rpc = JSON.parse(raw);
   } catch {
     const dataLine = raw.split(/\r?\n/).find((l) => l.startsWith('data:'));
-    parsed = dataLine ? JSON.parse(dataLine.slice(5).trim()) : { raw };
+    rpc = dataLine ? JSON.parse(dataLine.slice(5).trim()) : null;
   }
-  const textBlock = parsed?.result?.content?.find((c) => c.type === 'text')?.text;
-  if (textBlock) {
-    try { return JSON.parse(textBlock); } catch { return { summary: textBlock }; }
-  }
-  return parsed;
+  return interpretAudit(rpc);
 }
 
-const report = await callAudit(cleanDomain);
-const score = Number(report?.readiness_score ?? report?.score ?? 100);
-const issues = report?.failing_skus || report?.top_issues || report?.issues || [];
-const defectCount = Number(report?.failing_sku_count ?? issues.length ?? 0);
-const repairUrl = `https://agentcartfix.com/?domain=${encodeURIComponent(cleanDomain)}&utm_source=github_action`;
+const parsed = await callAudit(cleanDomain);
+const repairUrl = `https://agentcartfix.com/variant-ticket?domain=${encodeURIComponent(cleanDomain)}&utm_source=github_action`;
 
-console.log(`AgentCartFix X-Ray for ${cleanDomain}: score=${score}/100, defects=${defectCount}`);
-console.log(`Full report & reversible Liquid repair bundle: ${repairUrl}`);
+console.log(`AgentCartFix X-Ray for ${cleanDomain}: score=${parsed.score}/100, evidence=${parsed.evidence}, failedSkus=${parsed.failedSkus}, siteDefects=${parsed.siteDefects.length}`);
 
 if (process.env.GITHUB_OUTPUT) {
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `score=${score}\ndefect_count=${defectCount}\nrepair_url=${repairUrl}\n`);
+  fs.appendFileSync(
+    process.env.GITHUB_OUTPUT,
+    `score=${parsed.score}\nevidence=${parsed.evidence}\ndefect_count=${parsed.failedSkus + parsed.siteDefects.length}\nrepair_url=${repairUrl}\n`
+  );
 }
 
 if (process.env.GITHUB_STEP_SUMMARY) {
@@ -85,24 +114,21 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     '',
     `| Metric | Result |`,
     `|--------|--------|`,
-    `| **Readiness Score** | **${score} / 100** |`,
-    `| **Detected Variant / Schema Defects** | **${defectCount}** |`,
-    `| **Interactive Diagnostic & Repair Bundle** | [Open ${cleanDomain} on AgentCartFix](${repairUrl}) |`,
+    `| **Readiness Score** | **${parsed.score} / 100** |`,
+    `| **Catalog Evidence** | \`${parsed.evidence}\` (${parsed.checkedPages} product pages sampled) |`,
+    `| **Failing Sampled SKUs** | **${parsed.failedSkus}** |`,
+    `| **Site-Level Defects** | **${parsed.siteDefects.length}** |`,
+    `| **2-Variant Diagnostic** | [Inspect ${cleanDomain} on AgentCartFix](${repairUrl}) |`,
     ''
   ];
-  if (Array.isArray(issues) && issues.length > 0) {
-    lines.push('### Top Failing SKUs / Feed Drift');
-    for (const item of issues.slice(0, 5)) {
-      const label = item.handle || item.sku || item.title || item.code || 'SKU';
-      const reason = Array.isArray(item.reasons) ? item.reasons.join('; ') : (item.reason || item.message || JSON.stringify(item));
-      lines.push(`- **${label}**: ${reason}`);
-    }
-    lines.push('');
-  }
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
 }
 
-if (score < minScore) {
-  console.error(`Readiness score ${score} is below required min_score ${minScore}.`);
+if (parsed.evidence === 'not_measured' && minScore > 0) {
+  console.error(`Catalog evidence not_measured for ${cleanDomain} while min_score=${minScore} was required.`);
+  process.exit(1);
+}
+if (parsed.score < minScore) {
+  console.error(`Readiness score ${parsed.score} is below required min_score ${minScore}.`);
   process.exit(1);
 }
