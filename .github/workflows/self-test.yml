@@ -1,0 +1,15 @@
+name: Smoke Test Action
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit sample Shopify storefront
+        uses: ./
+        with:
+          domain: 'allbirds.com'
+          min_score: '0'

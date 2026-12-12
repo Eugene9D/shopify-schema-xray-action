@@ -1,0 +1,24 @@
+name: 'Shopify AI-Shopping & Merchant Center Schema X-Ray'
+description: 'Audits a live Shopify or DTC storefront for JSON-LD vs live variant price drift, missing GTINs, and ChatGPT Shopping / Google Merchant Center feed errors.'
+author: 'Play Rockets LLC'
+branding:
+  icon: 'shield'
+  color: 'blue'
+inputs:
+  domain:
+    description: 'Public Shopify or DTC storefront domain or URL (e.g. allbirds.com)'
+    required: true
+  min_score:
+    description: 'Minimum readiness score (0-100) before exiting non-zero. Default 0 (warn only).'
+    required: false
+    default: '0'
+outputs:
+  score:
+    description: 'AI-shopping readiness score (0-100)'
+  defect_count:
+    description: 'Number of failing SKUs or schema defects detected'
+  repair_url:
+    description: 'Direct link to validated reversible Shopify Liquid repair bundle'
+runs:
+  using: 'node20'
+  main: 'src/xray.mjs'
